@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const crypto = require('crypto');
+const http = require('http');
+const { WebSocketServer } = require('ws');
 
 const FILE = 'data.json';
 const UURL = process.env.UPSTASH_REDIS_REST_URL;
@@ -84,7 +86,61 @@ app.get('/board', (req, res) => {
   res.json(list);
 });
 
+// ---- Online maç odası (WebSocket) ----
+// Oyun, "presence" (anlık durum) paylaşır: her oyuncu kendi durumunu gönderir, diğerleri görür.
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/room', maxPayload: 64 * 1024 });
+const conns = new Map();
+let nid = 1;
+const sendTo = (ws, o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+wss.on('connection', (ws) => {
+  if (conns.size >= 300) { ws.close(); return; }
+  const id = String(nid++);
+  const c = { id, ws, pres: {} };
+  conns.set(id, c);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  sendTo(ws, { all: [...conns.values()].filter((o) => o !== c).map((o) => ({ id: o.id, p: o.pres })) });
+
+  ws.on('message', (buf) => {
+    let m;
+    try { m = JSON.parse(buf); } catch (e) { return; }
+    const p = m && m.p;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return;
+    const keys = Object.keys(p);
+    if (keys.length > 30) return;
+    keys.forEach((k) => { if (p[k] === null) delete c.pres[k]; else c.pres[k] = p[k]; });
+    const msg = JSON.stringify({ u: id, p });
+    // Maç içindeki sık güncellemeler sadece aynı maçtakilere gider
+    const scoped = c.pres.mc && !('mc' in p);
+    conns.forEach((o) => {
+      if (o === c || o.ws.readyState !== 1) return;
+      if (scoped && o.pres.mc !== c.pres.mc) return;
+      o.ws.send(msg);
+    });
+    // Bir maça yeni katılana, aynı maçtakilerin güncel durumunu gönder
+    if (p.mc) {
+      const same = [...conns.values()].filter((o) => o !== c && o.pres.mc === p.mc).map((o) => ({ id: o.id, p: o.pres }));
+      if (same.length) sendTo(ws, { sync: same });
+    }
+  });
+
+  ws.on('close', () => {
+    conns.delete(id);
+    conns.forEach((o) => sendTo(o.ws, { gone: id }));
+  });
+});
+
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    try { ws.ping(); } catch (e) {}
+  });
+}, 30000);
+
 load().then(() => {
   const port = process.env.PORT || 3000;
-  app.listen(port, () => console.log('Sunucu ' + port + ' portunda'));
+  server.listen(port, () => console.log('Sunucu ' + port + ' portunda'));
 });
